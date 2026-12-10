@@ -2,13 +2,20 @@ package nodecmd
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/Zenoglyphs-VM/zvm-core/release"
+	"github.com/Zenoglyphs-VM/zvm-core/store"
+	"github.com/Zenoglyphs-VM/zvm-node/api"
+	"github.com/Zenoglyphs-VM/zvm-node/node"
 )
 
 func TestReleaseInputsAreAllOrNoneBeforeReadingConfiguration(t *testing.T) {
@@ -103,6 +110,49 @@ func TestReleaseConfigurationUsesTheExactVerifiedStartupBytes(t *testing.T) {
 	if os.WriteFile(configPath, append(config, '\n'), 0600) != nil {
 		t.Fatal("change config")
 	}
+	t.Run("public observations retain their startup bindings", func(t *testing.T) {
+		db, err := store.Open(filepath.Join(dir, "node.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		handler := api.New(api.Config{
+			Rollup: cfg, Release: a, DB: db, Deriver: &node.Deriver{Cfg: cfg},
+		}).Handler()
+		request := func(path string, dst any) {
+			t.Helper()
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
+				json.Unmarshal(w.Body.Bytes(), dst) != nil {
+				t.Fatalf("invalid startup observation at %s", path)
+			}
+		}
+		var assertion release.Assertion
+		request("/api/release", &assertion)
+		if assertion.ManifestSHA256 != a.ManifestSHA256 || assertion.EpochSHA256 != a.EpochSHA256 ||
+			assertion.SigningMessage != a.SigningMessage || assertion.RuntimeObserved {
+			t.Fatal("release endpoint did not preserve the verified declaration")
+		}
+		var epoch struct {
+			Schema             int    `json:"schema"`
+			L1ChainID          string `json:"l1ChainId"`
+			L2ChainID          string `json:"l2ChainId"`
+			L2GenesisHash      string `json:"l2GenesisHash"`
+			LoadedRollupSHA256 string `json:"loadedRollupSha256"`
+		}
+		request("/api/epoch", &epoch)
+		loaded, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if epoch.Schema != 1 || epoch.L1ChainID != m.Epoch.L1ChainID ||
+			epoch.L2ChainID != m.Epoch.L2ChainID || epoch.L2GenesisHash != m.Epoch.L2GenesisHash ||
+			epoch.LoadedRollupSHA256 != fmt.Sprintf("%x", sha256.Sum256(loaded)) ||
+			epoch.LoadedRollupSHA256 == m.Epoch.RollupSHA256 {
+			t.Fatal("epoch endpoint did not preserve the loaded configuration fingerprint")
+		}
+	})
 	if _, _, err := loadReleaseConfiguration(configPath, paths); err == nil {
 		t.Fatal("a different but parse-equivalent configuration was accepted")
 	}

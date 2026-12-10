@@ -3,10 +3,12 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/catalyst"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
@@ -98,12 +101,18 @@ func openProtocolExecution(t *testing.T, ctx context.Context, genesis *core.Gene
 
 func TestProtocolExecutionHoldsAtSignedBoundary(t *testing.T) {
 	const boundary = 4
+	const last = 6
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cfg := &rollup.Config{L1ChainID: 70, L2ChainID: 7340470, Inbox: rollup.Inbox,
 		Vault: znn.Address{19: 163}, EVM: rollup.EVMIsthmus, L1StartHeight: 2,
 		L2GenesisTimestamp: 1_700_000_000, GasLimit: 30_000_000, MaxTxGas: 30_000_000,
-		ChunkTTL: 100, FinalityDepth: 100}
+		ChunkTTL: 100, FinalityDepth: 100,
+		FeeMarkets: []rollup.FeeMarket{
+			{Momentum: 3, Denominator: 40, Elasticity: 5},
+			{Momentum: 5, Denominator: 80, Elasticity: 4},
+		},
+	}
 	genesis, err := l2.BuildGenesis(cfg, cfg.L2GenesisTimestamp)
 	if err != nil {
 		t.Fatal(err)
@@ -119,8 +128,8 @@ func TestProtocolExecutionHoldsAtSignedBoundary(t *testing.T) {
 	}
 	var frontier atomic.Uint64
 	frontier.Store(1)
-	momentums := make([]*znn.DetailedMomentum, boundary+2)
-	for height := uint64(1); height <= boundary+1; height++ {
+	momentums := make([]*znn.DetailedMomentum, last+1)
+	for height := uint64(1); height <= last; height++ {
 		momentums[height] = &znn.DetailedMomentum{Momentum: &znn.Momentum{
 			Height: height, Hash: znn.Hash{0: byte(height)}, PreviousHash: znn.Hash{0: byte(height - 1)},
 			Timestamp: cfg.L2GenesisTimestamp + (height-1)*10,
@@ -156,7 +165,16 @@ func TestProtocolExecutionHoldsAtSignedBoundary(t *testing.T) {
 	control := openProtocolExecution(t, ctx, genesis, controlFixture, nom.URL)
 	held := openProtocolExecution(t, ctx, genesis, heldFixture, nom.URL)
 
-	for height := uint64(2); height <= boundary+1; height++ {
+	wantFees := [last + 1]executionFeeParameters{
+		2: {denominator: 250, elasticity: 6}, // Genesis parameters apply before the schedule.
+		3: {denominator: 40, elasticity: 5},
+		4: {denominator: 40, elasticity: 5},
+		5: {denominator: 80, elasticity: 4},
+		6: {denominator: 80, elasticity: 4},
+	}
+	parent := genesis.ToBlock().Header()
+	parentFees := wantFees[2]
+	for height := uint64(2); height <= last; height++ {
 		frontier.Store(height)
 		if advanced, err := control.deriver.step(ctx); err != nil || !advanced {
 			t.Fatalf("supported derivation at %d: %v", height, err)
@@ -166,6 +184,11 @@ func TestProtocolExecutionHoldsAtSignedBoundary(t *testing.T) {
 		if controlHead.Height != height || header.Hash() != controlHead.L2Hash || header.GasUsed == 0 {
 			t.Fatal("control did not execute and accept the expected block")
 		}
+		if header.ParentHash != parent.Hash() {
+			t.Fatalf("canonical parent changed at momentum %d", height)
+		}
+		checkExecutionFeeHeader(t, height, parent, header, parentFees, wantFees[height])
+		parent, parentFees = header, wantFees[height]
 		before, requests, progress := held.deriver.Head(), held.requests.Load(), held.deriver.lastProgress.Load()
 		advanced, err := held.deriver.step(ctx)
 		stored, dbErr := held.deriver.DB.Head()
@@ -191,7 +214,7 @@ func TestProtocolExecutionHoldsAtSignedBoundary(t *testing.T) {
 			t.Fatal("the original protocol hold was lost")
 		}
 	}
-	if control.derived != 4 || held.derived != 2 {
+	if control.derived != last-1 || held.derived != 2 {
 		t.Fatalf("unexpected committed callbacks: control %d, held %d", control.derived, held.derived)
 	}
 	t.Logf("Embedded clients agreed through momentum %d. Control committed %d blocks. The guard held at %d after %d blocks with zero further Engine API requests.",
@@ -217,4 +240,35 @@ func TestProtocolExecutionHoldsAtSignedBoundary(t *testing.T) {
 		}
 		t.Logf("Reopened SQLite retained momentum %d and rejected initialization before any execution-client access.", after.Height)
 	})
+}
+
+type executionFeeParameters struct {
+	denominator uint32
+	elasticity  uint32
+}
+
+func checkExecutionFeeHeader(t *testing.T, momentum uint64, parent, header *types.Header, parentFees, currentFees executionFeeParameters) {
+	t.Helper()
+	var extra [9]byte // Isthmus uses the two uint32 fields after the version byte.
+	binary.BigEndian.PutUint32(extra[1:5], currentFees.denominator)
+	binary.BigEndian.PutUint32(extra[5:9], currentFees.elasticity)
+	if !bytes.Equal(header.Extra, extra[:]) {
+		t.Fatalf("momentum %d fee fields: got %x, want %x", momentum, header.Extra, extra)
+	}
+
+	// The test uses low-utilization blocks. The fee for the current header
+	// follows the parent block's parameters, including across schedule changes.
+	target := parent.GasLimit / uint64(parentFees.elasticity)
+	if parent.GasUsed >= target || parent.BaseFee == nil || header.BaseFee == nil {
+		t.Fatalf("momentum %d did not supply the expected low-utilization fee inputs", momentum)
+	}
+	delta := new(big.Int).Mul(parent.BaseFee, new(big.Int).SetUint64(target-parent.GasUsed))
+	delta.Quo(delta, new(big.Int).SetUint64(target))
+	delta.Quo(delta, new(big.Int).SetUint64(uint64(parentFees.denominator)))
+	wantBaseFee := new(big.Int).Sub(parent.BaseFee, delta)
+	if header.BaseFee.Cmp(wantBaseFee) != 0 {
+		t.Fatalf("momentum %d base fee: got %s, want %s from the parent parameters", momentum, header.BaseFee, wantBaseFee)
+	}
+	t.Logf("Momentum %d committed fee parameters %d/%d and base fee %s from the parent parameters %d/%d.",
+		momentum, currentFees.denominator, currentFees.elasticity, header.BaseFee, parentFees.denominator, parentFees.elasticity)
 }

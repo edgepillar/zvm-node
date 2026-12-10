@@ -121,6 +121,9 @@ func newProtocol(t testing.TB, isthmus *rollup.Config, extra ...release.Protocol
 			{Rule: "derivation", Version: 1, Momentum: isthmus.L1StartHeight},
 			{Rule: "evm-isthmus", Version: 1, Momentum: isthmus.L1StartHeight},
 		}
+		if from := isthmus.FeeMarketFrom(); from != 0 {
+			requirements = append(requirements, release.ProtocolRequirement{Rule: "fee-market", Version: 1, Momentum: from})
+		}
 	}
 	policy := release.ProtocolActivationPolicy{
 		Schema: 1, EpochID: m.Epoch.ID, ChainID: m.Epoch.L2ChainID,

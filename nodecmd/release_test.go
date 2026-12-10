@@ -15,6 +15,7 @@ import (
 	"github.com/Zenoglyphs-VM/zvm-core/release"
 	"github.com/Zenoglyphs-VM/zvm-core/store"
 	"github.com/Zenoglyphs-VM/zvm-node/api"
+	"github.com/Zenoglyphs-VM/zvm-node/internal/testfixture"
 	"github.com/Zenoglyphs-VM/zvm-node/node"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -180,6 +181,48 @@ func TestReleaseConfigurationUsesTheExactVerifiedStartupBytes(t *testing.T) {
 	}
 	if _, a, err := loadReleaseConfiguration(configPath, [4]string{}); err != nil || a != nil {
 		t.Fatal("unconfigured release mode fabricated an identity")
+	}
+}
+
+func TestStatusAgreementExportsEnforcedProtocolPolicy(t *testing.T) {
+	fixture := testfixture.NewProtocol(t)
+	db, err := store.Open(filepath.Join(t.TempDir(), "protocol-status.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	server := rpc.NewServer()
+	t.Cleanup(server.Stop)
+	client := ethclient.NewClient(rpc.DialInProc(server))
+	t.Cleanup(client.Close)
+	handler := api.New(api.Config{
+		Rollup: fixture.Config, Release: fixture.Assertion, DB: db, Eth: client,
+		Deriver: &node.Deriver{Cfg: fixture.Config, Protocol: fixture.Guard},
+	}).Handler()
+
+	replies := make(map[string][]byte, 3)
+	for _, path := range []string{"/api/info", "/api/release", "/api/epoch"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || !json.Valid(w.Body.Bytes()) {
+			t.Fatalf("invalid status observation at %s", path)
+		}
+		replies[path] = bytes.Clone(w.Body.Bytes())
+	}
+	var observation struct {
+		Protocol node.ProtocolStatus `json:"protocol"`
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(fixture.Policy))
+	if json.Unmarshal(replies["/api/info"], &observation) != nil || !observation.Protocol.Enforced ||
+		observation.Protocol.Blocked || observation.Protocol.PolicySHA256 != digest {
+		t.Fatal("the Node response did not identify the enforced, release-pinned protocol policy")
+	}
+	loaded, err := json.Marshal(fixture.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path := os.Getenv("ZVM_TEST_STATUS_PROTOCOL_EXPORT"); path != "" {
+		writeStatusAgreementFixture(t, path, fmt.Sprintf("%x", sha256.Sum256(loaded)), replies)
 	}
 }
 

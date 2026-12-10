@@ -23,9 +23,25 @@ jobs:
           go-version-file: go.mod
 
       - run: go version
+      - name: Verify the checked-out Core revision
+        run: |
+          expected_core="$(git rev-parse HEAD:zvm-core)"
+          test "$(git -C zvm-core rev-parse HEAD)" = "$expected_core"
+          printf 'CORE_REVISION=%s\n' "$expected_core"
       - run: go build ./...
       - run: go vet ./...
-      - run: go test -json -count=1 -timeout=3m ./...
+      - name: Run uncached tests and require protocol and release observations
+        run: |
+          set -o pipefail
+          go test -json -count=1 -timeout=3m ./... | tee "$RUNNER_TEMP/zvm-node-tests.jsonl"
+          jq -es '
+            def passed($package; $name):
+              any(.[]; .Action == "pass" and .Package == ("github.com/Zenoglyphs-VM/zvm-node/" + $package) and .Test == $name);
+            passed("node"; "TestProtocolExecutionHoldsAtSignedBoundary") and
+            passed("node"; "TestProtocolExecutionHoldsAtSignedBoundary/reopened_database_holds_before_engine_access") and
+            passed("nodecmd"; "TestReleaseConfigurationUsesTheExactVerifiedStartupBytes") and
+            passed("nodecmd"; "TestReleaseConfigurationUsesTheExactVerifiedStartupBytes/public_observations_retain_their_startup_bindings")
+          ' "$RUNNER_TEMP/zvm-node-tests.jsonl"
       - run: go test -race -json -count=1 -timeout=5m ./...
 
   compiler-isolation:

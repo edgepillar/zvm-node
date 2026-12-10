@@ -16,6 +16,8 @@ import (
 	"github.com/Zenoglyphs-VM/zvm-core/store"
 	"github.com/Zenoglyphs-VM/zvm-node/api"
 	"github.com/Zenoglyphs-VM/zvm-node/node"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 func TestReleaseInputsAreAllOrNoneBeforeReadingConfiguration(t *testing.T) {
@@ -116,16 +118,30 @@ func TestReleaseConfigurationUsesTheExactVerifiedStartupBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = db.Close() })
-		handler := api.New(api.Config{
+		apiConfig := api.Config{
 			Rollup: cfg, Release: a, DB: db, Deriver: &node.Deriver{Cfg: cfg},
-		}).Handler()
+		}
+		wirePath := os.Getenv("ZVM_TEST_STATUS_AGREEMENT_EXPORT")
+		replies := make(map[string][]byte)
+		if wirePath != "" {
+			// The info handler also looks up an optional live header. This
+			// in-process RPC server leaves that lookup unavailable.
+			rpcServer := rpc.NewServer()
+			t.Cleanup(rpcServer.Stop)
+			apiConfig.Eth = ethclient.NewClient(rpc.DialInProc(rpcServer))
+			t.Cleanup(apiConfig.Eth.Close)
+		}
+		handler := api.New(apiConfig).Handler()
 		request := func(path string, dst any) {
 			t.Helper()
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
-			if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" ||
+			if w.Code != http.StatusOK || (path != "/api/info" && w.Header().Get("Cache-Control") != "no-store") ||
 				json.Unmarshal(w.Body.Bytes(), dst) != nil {
 				t.Fatalf("invalid startup observation at %s", path)
+			}
+			if wirePath != "" {
+				replies[path] = bytes.Clone(w.Body.Bytes())
 			}
 		}
 		var assertion release.Assertion
@@ -146,11 +162,17 @@ func TestReleaseConfigurationUsesTheExactVerifiedStartupBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		loadedDigest := fmt.Sprintf("%x", sha256.Sum256(loaded))
 		if epoch.Schema != 1 || epoch.L1ChainID != m.Epoch.L1ChainID ||
 			epoch.L2ChainID != m.Epoch.L2ChainID || epoch.L2GenesisHash != m.Epoch.L2GenesisHash ||
-			epoch.LoadedRollupSHA256 != fmt.Sprintf("%x", sha256.Sum256(loaded)) ||
+			epoch.LoadedRollupSHA256 != loadedDigest ||
 			epoch.LoadedRollupSHA256 == m.Epoch.RollupSHA256 {
 			t.Fatal("epoch endpoint did not preserve the loaded configuration fingerprint")
+		}
+		if wirePath != "" {
+			var info json.RawMessage
+			request("/api/info", &info)
+			writeStatusAgreementFixture(t, wirePath, loadedDigest, replies)
 		}
 	})
 	if _, _, err := loadReleaseConfiguration(configPath, paths); err == nil {
@@ -158,5 +180,25 @@ func TestReleaseConfigurationUsesTheExactVerifiedStartupBytes(t *testing.T) {
 	}
 	if _, a, err := loadReleaseConfiguration(configPath, [4]string{}); err != nil || a != nil {
 		t.Fatal("unconfigured release mode fabricated an identity")
+	}
+}
+
+func writeStatusAgreementFixture(t *testing.T, path, loadedDigest string, replies map[string][]byte) {
+	t.Helper()
+	data, err := json.Marshal(struct {
+		Schema                   int               `json:"schema"`
+		ExpectedLoadedRollupHash string            `json:"expectedLoadedRollupSha256"`
+		Responses                map[string][]byte `json:"responses"`
+	}{1, loadedDigest, replies})
+	if err != nil || len(data) > 64<<10 {
+		t.Fatalf("invalid Status agreement fixture: %v", err)
+	}
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal("could not exclusively create the Status agreement fixture")
+	}
+	_, writeErr := out.Write(data)
+	if closeErr := out.Close(); writeErr != nil || closeErr != nil {
+		t.Fatal("could not write the complete Status agreement fixture")
 	}
 }

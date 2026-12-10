@@ -19,7 +19,7 @@ func TestReleaseRouteFreezesPublicAssertionWithoutClaimingRuntime(t *testing.T) 
 	if err := json.Unmarshal(raw, &vector); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{cfg: Config{Public: true, Release: &vector.Assertion}}
+	s := &Server{cfg: Config{Release: &vector.Assertion}}
 	h := s.Handler()
 	wanted := vector.Assertion.ManifestSHA256
 	vector.Assertion.ManifestSHA256 = "changed"
@@ -40,7 +40,7 @@ func TestReleaseRouteFreezesPublicAssertionWithoutClaimingRuntime(t *testing.T) 
 }
 
 func TestReleaseRouteRefusesMissingDeclarationAndWriteMethods(t *testing.T) {
-	s := &Server{cfg: Config{Public: true}}
+	s := &Server{}
 	h := s.Handler()
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		r := httptest.NewRecorder()

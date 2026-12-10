@@ -39,7 +39,7 @@ func TestProtocolHealthAndInfoExposeImmediateHoldDespiteExtensionFields(t *testi
 	defer srv.Stop()
 	eth := ethclient.NewClient(rpc.DialInProc(srv))
 	defer eth.Close()
-	s := &Server{cfg: Config{Public: true, Rollup: f.Config, Deriver: d, Eth: eth, Extensions: []Extension{protocolExtension{}}}}
+	s := &Server{cfg: Config{Rollup: f.Config, Deriver: d, Eth: eth, Extensions: []Extension{protocolExtension{}}}}
 	h := s.Handler()
 	request := func(path string) (int, map[string]json.RawMessage) {
 		t.Helper()

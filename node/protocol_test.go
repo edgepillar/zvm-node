@@ -49,20 +49,22 @@ func TestProtocolHaltPrecedesPlanningEngineAndPersistence(t *testing.T) {
 	for _, height := range []uint64{11, 12, 13} {
 		t.Run(new(big.Int).SetUint64(height).String(), func(t *testing.T) {
 			d, head := protocolNode(t, height-1)
-			if _, err := d.DB.SQL().Exec("DROP TABLE chunks"); err != nil {
-				t.Fatal(err)
-			}
-			chunk := znn.Hash{0: 7}
-			block := &znn.AccountBlock{BlockType: znn.BlockTypeUserSend, Address: znn.Address{19: 9}, ToAddress: d.Cfg.Inbox, Data: derive.EncodeAssemble([]znn.Hash{chunk})}
-			block.Hash = block.ComputeHash()
-			dm := &znn.DetailedMomentum{Momentum: &znn.Momentum{Height: height, Hash: znn.Hash{0: byte(height)}, PreviousHash: head.Hash, Timestamp: d.Cfg.L2GenesisTimestamp + height*10, Content: []znn.AccountHeader{{Hash: block.Hash}}}, Blocks: []*znn.AccountBlock{block}}
+			// A content entry without its loaded block is rejected by the
+			// planner before any Engine call, including on the pinned Core.
+			dm := &znn.DetailedMomentum{Momentum: &znn.Momentum{
+				Height:       height,
+				Hash:         znn.Hash{0: byte(height)},
+				PreviousHash: head.Hash,
+				Timestamp:    d.Cfg.L2GenesisTimestamp + height*10,
+				Content:      []znn.AccountHeader{{Hash: znn.Hash{0: 7}}},
+			}}
 			d.lastProgress.Store(123)
 			notified := false
 			d.OnDerived = func(*store.Derived) { notified = true }
 			err := d.deriveOne(context.Background(), dm)
 			var halt *release.ProtocolHalt
 			if height == 11 {
-				if err == nil || !strings.Contains(err.Error(), "reading chunk") {
+				if err == nil || !strings.Contains(err.Error(), "0 blocks for 1 content entries") {
 					t.Fatalf("supported pre-boundary planning not reached: %v", err)
 				}
 			} else if !errors.As(err, &halt) || halt.Requirement.Momentum != 12 {
